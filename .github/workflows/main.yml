@@ -1,16 +1,24 @@
 name: Generate playlist
 
 # 本文件基于官方 main.yml 修改：
-# 1. 增加每天北京时间凌晨 6 点左右的定时触发（cron 使用 UTC 时间，18:22 UTC ≈ 北京时间次日 06:18）。
-# 2. 在 publish-release 任务中新增步骤：把 result.txt / result.m3u 发布到独立单提交的 gh-pages 分支（不基于主分支、无历史堆积），
-#    用于 jsDelivr CDN 加速，并在发布后自动刷新 jsDelivr 缓存。主分支代码与 Pages/Release 发布方式保持官方原样不变。
-# GitHub 说明：定时任务在仓库 60 天无任何提交后会被自动停用，届时到 Actions 页面手动 Enable workflow 即可。
+# 1. 定时触发（cron 使用 UTC 时间），每天两个错开的触发点：
+#    - 22:18 UTC = 北京时间次日 06:18（主）
+#    - 02:37 UTC = 北京时间 10:37（备用）
+#    GitHub 在整点前后负载高时可能直接丢弃 schedule 事件，因此用第二个错峰 cron 兜底；
+#    preflight 任务会在"最近 20 小时内已成功发布 Release"时跳过本次，不会重复生成/发布。
+# 2. keepalive 任务：定时运行时向 keepalive 侧分支推送一个空提交（不动主分支），
+#    防止仓库 60 天无提交导致 schedule 工作流被 GitHub 自动停用。
+# 3. publish-release 任务中把 result.txt / result.m3u 发布到独立单提交的 gh-pages 分支
+#    （不基于主分支、无历史堆积），用于 jsDelivr CDN 加速，并在发布后自动刷新 jsDelivr 缓存。
+#    主分支代码与 Pages/Release 发布方式保持官方原样不变。
+# 4. 如果 Actions 页面仍出现 "This workflow was disabled"，手动点 Enable workflow 即可。
 # jsDelivr 订阅地址：https://cdn.jsdelivr.net/gh/<用户名>/iptv-api@gh-pages/result.txt
 
 on:
   workflow_dispatch:
   schedule:
     - cron: '18 22 * * *'
+    - cron: '37 2 * * *'
 
 permissions:
   contents: read
@@ -20,7 +28,69 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  preflight:
+    name: Preflight check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - name: Skip scheduled run if a release was already published in the last 20 hours
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" != "schedule" ]]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          published="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1 \
+            --json publishedAt --jq '.[0].publishedAt')"
+          if [[ -n "$published" && "$published" != "null" ]]; then
+            pub_ts="$(date -d "$published" +%s)"
+            now_ts="$(date +%s)"
+            if (( now_ts - pub_ts < 20 * 3600 )); then
+              echo "最近一次 Release 发布于 $published，跳过本次定时运行。"
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              {
+                echo "### Skipped scheduled run"
+                echo
+                echo "最近一次 Release 发布于 \`$published\`（20 小时内），本次定时运行已跳过，避免重复生成和发布。"
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+  keepalive:
+    name: Keepalive (prevent scheduled workflow from being disabled)
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Push empty commit to side branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          rm -rf keepalive-repo
+          git init -q keepalive-repo
+          cd keepalive-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --allow-empty -m "chore: keepalive to keep scheduled workflow enabled [skip ci]"
+          git branch -M keepalive
+          git push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" keepalive
+
   generate:
+    needs: preflight
+    if: ${{ !cancelled() && needs.preflight.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 300
     permissions:
@@ -255,7 +325,6 @@ jobs:
               "The upstream Pages site provides subscription URLs and previews, with Download buttons pointing to this Release. Its results and logs are for functional testing only. Content completeness, availability, and continued updates are not guaranteed. For actual use, [Fork the project](https://github.com/Guovin/iptv-api/fork) and run your own workflow." \
               "$pages_link"
           fi
-
           mapfile -d '' local_assets < <(find release-assets -maxdepth 1 -type f -print0 | sort -z)
           gh release create "$RELEASE_TAG" "${local_assets[@]}" \
             --repo "$GITHUB_REPOSITORY" \
@@ -263,7 +332,6 @@ jobs:
             --title "$release_title" \
             --notes "$release_notes" \
             --prerelease
-
           find release-assets -maxdepth 1 -type f -printf '%f\n' | sort > /tmp/local-assets.txt
           gh release view "$RELEASE_TAG" \
             --repo "$GITHUB_REPOSITORY" \
@@ -313,4 +381,5 @@ jobs:
               echo "- CDN M3U: https://cdn.jsdelivr.net/gh/${GITHUB_REPOSITORY}@gh-pages/result.m3u"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+
 # re-register schedule 2026-11-23
