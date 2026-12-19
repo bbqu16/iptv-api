@@ -3,6 +3,7 @@
 # This is a list of subscription sources, with one subscription address per line
 # Supports setting UA: https://xxx.com/subscribe.m3u UA="xxx"
 
+https://raw.githubusercontent.com/CCSH/IPTV/refs/heads/main/live_platforms.m3u
 https://raw.githubusercontent.com/CCSH/IPTV/refs/heads/main/live.m3u
 https://cdn.jsdelivr.net/gh/CCSH/IPTV@refs/heads/main/live.m3u
 http://盒子迷.top/ZB
